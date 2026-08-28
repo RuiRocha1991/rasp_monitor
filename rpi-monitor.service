@@ -1,0 +1,14 @@
+[Unit]
+Description=RPi Monitor - Dashboard de sistema
+After=network.target
+
+[Service]
+Type=simple
+User=www-data
+WorkingDirectory=/opt/rpi-monitor
+ExecStart=/usr/bin/python3 /opt/rpi-monitor/app.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
