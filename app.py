@@ -4,120 +4,9 @@ import psutil
 import os
 import json
 import time
-import threading
 from flask import Flask, jsonify, render_template_string, Response, request
-from setproctitle import setproctitle
-setproctitle('rpi-monitor')
 
 app = Flask(__name__)
-
-# SSE: último snapshot e lock para thread-safety
-_last_snapshot = {}
-_snapshot_lock = threading.Lock()
-
-def collect_stats():
-    """Recolhe todos os dados do sistema."""
-    cpu_freq = psutil.cpu_freq()
-    ram = psutil.virtual_memory()
-
-    temp_cpu = None
-    temp_gpu = None
-    try:
-        temps = psutil.sensors_temperatures()
-        for key in ('cpu_thermal', 'coretemp', 'cpu-thermal', 'soc_thermal'):
-            if key in temps and temps[key]:
-                temp_cpu = temps[key][0].current
-                break
-    except Exception:
-        pass
-    try:
-        result = subprocess.run(['vcgencmd', 'measure_temp'], capture_output=True, text=True, timeout=2)
-        val = result.stdout.strip().replace("temp=", "").replace("'C", "")
-        temp_gpu = float(val)
-    except Exception:
-        pass
-
-    net = psutil.net_io_counters()
-    try:
-        import socket
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
-    except Exception:
-        ip = None
-
-    disks = []
-    for part in psutil.disk_partitions(all=False):
-        try:
-            usage = psutil.disk_usage(part.mountpoint)
-            disks.append({
-                'mountpoint': part.mountpoint,
-                'fstype': part.fstype,
-                'used': usage.used,
-                'total': usage.total,
-                'percent': usage.percent,
-            })
-        except Exception:
-            pass
-
-    procs = []
-    for p in psutil.process_iter(['pid', 'name', 'cpu_percent', 'memory_percent', 'memory_info']):
-        try:
-            mem_bytes = p.info['memory_info'].rss if p.info['memory_info'] else 0
-            procs.append({
-                'pid': p.info['pid'],
-                'name': p.info['name'],
-                'cpu': p.info['cpu_percent'] or 0,
-                'mem': p.info['memory_percent'] or 0,
-                'mem_bytes': mem_bytes,
-            })
-        except Exception:
-            pass
-    procs.sort(key=lambda x: x['cpu'], reverse=True)
-    procs = procs[:50]
-
-    return {
-        'cpu': {
-            'percent': psutil.cpu_percent(interval=None),
-            'cores': psutil.cpu_count(logical=True),
-            'freq': cpu_freq.current if cpu_freq else None,
-        },
-        'ram': {
-            'percent': ram.percent,
-            'used': ram.used,
-            'total': ram.total,
-        },
-        'temp': {'cpu': temp_cpu, 'gpu': temp_gpu},
-        'uptime': int(time.time() - psutil.boot_time()),
-        'hostname': os.uname().nodename,
-        'net': {
-            'bytes_sent': net.bytes_sent,
-            'bytes_recv': net.bytes_recv,
-            'ip': ip,
-        },
-        'disks': disks,
-        'processes': procs,
-    }
-
-def background_collector():
-    """Thread que recolhe stats continuamente e deteta mudancas."""
-    # Primeiro ciclo para inicializar cpu_percent
-    psutil.cpu_percent(interval=None)
-    time.sleep(1)
-    while True:
-        try:
-            data = collect_stats()
-            with _snapshot_lock:
-                _last_snapshot.clear()
-                _last_snapshot.update(data)
-        except Exception:
-            pass
-        time.sleep(1)
-
-# Inicia thread de recolha em background
-collector_thread = threading.Thread(target=background_collector, daemon=True)
-collector_thread.start()
 
 HTML = '''<!DOCTYPE html>
 <html lang="pt">
@@ -635,9 +524,9 @@ async function refresh() {
       return `<tr>
         <td>${disk.mountpoint}</td>
         <td style="color:var(--muted)">${disk.fstype}</td>
-        '<td >' + fmt(disk.used) + '</td>' +
-        '<td style="font-family:monospace;color:var(--muted)">' + fmt(disk.total) + '</td>' +
-        <td style="font-family:monospace" class="${colorClass(pct)}">${pct.toFixed(1)}%</td>
+        <td style="font-family:'JetBrains Mono',monospace">${fmt(disk.used)}</td>
+        <td style="font-family:'JetBrains Mono',monospace;color:var(--muted)">${fmt(disk.total)}</td>
+        <td style="font-family:'JetBrains Mono',monospace" class="${colorClass(pct)}">${pct.toFixed(1)}%</td>
         <td><div class="mini-bar-wrap"><div class="mini-bar" style="width:${pct}%;background:${barColor(pct)}"></div></div></td>
       </tr>`;
     }).join('');
@@ -669,31 +558,18 @@ async function runAction(action) {
   refresh();
 }
 
-// SSE — ligacao persistente ao servidor
+// Polling simples
 let allProcs = [];
 let sortKey = 'cpu';
 let filterStr = '';
-let sseOk = false;
 
-function connectSSE() {
-  const es = new EventSource('/api/stream');
-
-  es.onopen = () => {
-    sseOk = true;
-    document.querySelector('.pulse-dot').style.background = 'var(--green)';
-  };
-
-  es.onmessage = (e) => {
-    try { applyData(JSON.parse(e.data)); } catch(_) {}
-  };
-
-  es.onerror = () => {
-    sseOk = false;
+async function refresh() {
+  try {
+    const d = await fetch('/api/stats').then(r => r.json());
+    applyData(d);
+  } catch(e) {
     document.querySelector('.pulse-dot').style.background = 'var(--red)';
-    es.close();
-    // Reconecta apos 3s
-    setTimeout(connectSSE, 3000);
-  };
+  }
 }
 
 function applyData(d) {
@@ -744,9 +620,9 @@ function applyData(d) {
     return '<tr>' +
       '<td>' + disk.mountpoint + '</td>' +
       '<td style="color:var(--muted)">' + disk.fstype + '</td>' +
-      '<td style="font-family:monospace">' + fmt(disk.used) + '</td>' +
-      '<td style="font-family:monospace;color:var(--muted)">' + fmt(disk.total) + '</td>' +
-      '<td style="font-family:monospace" class="' + colorClass(pct) + '">' + pct.toFixed(1) + '%</td>' +
+      '<td style="font-family:\'JetBrains Mono\',monospace">' + fmt(disk.used) + '</td>' +
+      '<td style="font-family:\'JetBrains Mono\',monospace;color:var(--muted)">' + fmt(disk.total) + '</td>' +
+      '<td style="font-family:\'JetBrains Mono\',monospace" class="' + colorClass(pct) + '">' + pct.toFixed(1) + '%</td>' +
       '<td><div class="mini-bar-wrap"><div class="mini-bar" style="width:' + pct + '%;background:' + barColor(pct) + '"></div></div></td>' +
       '</tr>';
   }).join('');
@@ -763,7 +639,7 @@ connectSSE();
   document.querySelectorAll('.tm-tab').forEach(b => b.classList.remove('active'));
   btn.classList.add('active');
   renderProcs();
-
+}
 
 function filterProcs() {
   filterStr = document.getElementById('proc-search').value.toLowerCase();
@@ -783,11 +659,11 @@ function renderProcs() {
     const memPct = p.mem.toFixed(1);
     const memAbs = fmt(p.mem_bytes || 0);
     return `<tr>
-      <td style="color:var(--muted);font-family:JetBrains Mono,monospace;font-size:.72rem">${p.pid}</td>
+      <td style="color:var(--muted);font-family:'JetBrains Mono',monospace;font-size:.72rem">${p.pid}</td>
       <td style="font-weight:500;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${p.name}">${p.name}</td>
-      <td class="${colorClass(p.cpu)}" style="font-family:JetBrains Mono,monospace">${p.cpu.toFixed(1)}%</td>
-      <td class="${colorClass(p.mem)}" style="font-family:JetBrains Mono,monospace">${memPct}%</td>
-      <td style="color:var(--muted);font-family:JetBrains Mono,monospace;font-size:.72rem">${memAbs}</td>
+      <td class="${colorClass(p.cpu)}" style="font-family:'JetBrains Mono',monospace">${p.cpu.toFixed(1)}%</td>
+      <td class="${colorClass(p.mem)}" style="font-family:'JetBrains Mono',monospace">${memPct}%</td>
+      <td style="color:var(--muted);font-family:'JetBrains Mono',monospace;font-size:.72rem">${memAbs}</td>
       <td><div class="mini-bar-wrap" style="width:60px"><div class="mini-bar" style="width:${Math.min(p.mem*5,100)}%;background:${barColor(p.mem*5)}"></div></div></td>
       <td style="text-align:right">
         <button class="kill-btn" onclick="killProc(${p.pid},'term')" title="Terminar (SIGTERM)">term</button>
@@ -812,6 +688,9 @@ async function killProc(pid, mode) {
   }
   setTimeout(() => {}, 800);
 }
+
+refresh();
+setInterval(refresh, 3000);
 </script>
 </body>
 </html>'''
@@ -822,29 +701,90 @@ def index():
     return render_template_string(HTML)
 
 
-@app.route('/api/stream')
-def stream():
-    """SSE — envia dados sempre que ha atualizacao."""
-    def generate():
-        last_sent = {}
-        yield "retry: 2000\n\n"  # reconecta em 2s se cair
-        while True:
-            with _snapshot_lock:
-                data = dict(_last_snapshot)
-            if data and data != last_sent:
-                last_sent = data
-                yield f"data: {json.dumps(data)}\n\n"
-            time.sleep(0.5)  # verifica mudancas a cada 500ms
-    return Response(generate(), mimetype='text/event-stream',
-                    headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
-
-
 @app.route('/api/stats')
 def stats():
-    """Endpoint REST mantido para compatibilidade."""
-    with _snapshot_lock:
-        data = dict(_last_snapshot)
-    return jsonify(data) if data else jsonify({'error': 'A aguardar dados...'}), 503
+    cpu_freq = psutil.cpu_freq()
+    ram = psutil.virtual_memory()
+
+    temp_cpu = None
+    temp_gpu = None
+    try:
+        temps = psutil.sensors_temperatures()
+        for key in ('cpu_thermal', 'coretemp', 'cpu-thermal', 'soc_thermal'):
+            if key in temps and temps[key]:
+                temp_cpu = temps[key][0].current
+                break
+    except Exception:
+        pass
+    try:
+        result = subprocess.run(['vcgencmd', 'measure_temp'], capture_output=True, text=True, timeout=2)
+        val = result.stdout.strip().replace("temp=", "").replace("'C", "")
+        temp_gpu = float(val)
+    except Exception:
+        pass
+
+    net = psutil.net_io_counters()
+    try:
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+    except Exception:
+        ip = None
+
+    disks = []
+    for part in psutil.disk_partitions(all=False):
+        try:
+            usage = psutil.disk_usage(part.mountpoint)
+            disks.append({
+                'mountpoint': part.mountpoint,
+                'fstype': part.fstype,
+                'used': usage.used,
+                'total': usage.total,
+                'percent': usage.percent,
+            })
+        except Exception:
+            pass
+
+    procs = []
+    for p in psutil.process_iter(['pid', 'name', 'cpu_percent', 'memory_percent', 'memory_info']):
+        try:
+            mem_bytes = p.info['memory_info'].rss if p.info['memory_info'] else 0
+            procs.append({
+                'pid': p.info['pid'],
+                'name': p.info['name'],
+                'cpu': p.info['cpu_percent'] or 0,
+                'mem': p.info['memory_percent'] or 0,
+                'mem_bytes': mem_bytes,
+            })
+        except Exception:
+            pass
+    procs.sort(key=lambda x: x['cpu'], reverse=True)
+    procs = procs[:50]
+
+    return jsonify({
+        'cpu': {
+            'percent': psutil.cpu_percent(interval=1),
+            'cores': psutil.cpu_count(logical=True),
+            'freq': cpu_freq.current if cpu_freq else None,
+        },
+        'ram': {
+            'percent': ram.percent,
+            'used': ram.used,
+            'total': ram.total,
+        },
+        'temp': {'cpu': temp_cpu, 'gpu': temp_gpu},
+        'uptime': int(time.time() - psutil.boot_time()),
+        'hostname': os.uname().nodename,
+        'net': {
+            'bytes_sent': net.bytes_sent,
+            'bytes_recv': net.bytes_recv,
+            'ip': ip,
+        },
+        'disks': disks,
+        'processes': procs,
+    })
 
 
 ACTIONS = {
